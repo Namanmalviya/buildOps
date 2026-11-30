@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { authenticateUser, MOCK_AUTH_USERS } from '../mock/authUsers';
+import { apiClient } from '../services/api';
 import { ROLES } from '../constants/roles';
 
 const AUTH_STORAGE_KEY = 'buildops_auth_session';
@@ -19,58 +19,84 @@ export const AuthProvider = ({ children }) => {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
 
-  // Initialize auth state from local or session storage
   useEffect(() => {
-    try {
-      const storedLocal = localStorage.getItem(AUTH_STORAGE_KEY);
-      const storedSession = sessionStorage.getItem(AUTH_STORAGE_KEY);
-      const rawData = storedLocal || storedSession;
+    const initSession = async () => {
+      try {
+        const storedLocal = localStorage.getItem(AUTH_STORAGE_KEY);
+        const storedSession = sessionStorage.getItem(AUTH_STORAGE_KEY);
+        const rawData = storedLocal || storedSession;
 
-      if (rawData) {
-        const parsed = JSON.parse(rawData);
-        if (parsed && parsed.user && parsed.token) {
-          setUser(parsed.user);
-          setRole(parsed.user.role || ROLES.ADMIN);
-          setIsAuthenticated(true);
+        if (!rawData) {
+          return;
         }
+
+        const parsed = JSON.parse(rawData);
+        if (!parsed?.token) {
+          localStorage.removeItem(AUTH_STORAGE_KEY);
+          sessionStorage.removeItem(AUTH_STORAGE_KEY);
+          return;
+        }
+
+        // Verify stored JWT against the Express backend
+        const res = await apiClient.get('/auth/me');
+        if (res?.success && res.user) {
+          setUser({ ...res.user, token: parsed.token });
+          setRole(res.user.role || ROLES.ADMIN);
+          setIsAuthenticated(true);
+        } else {
+          localStorage.removeItem(AUTH_STORAGE_KEY);
+          sessionStorage.removeItem(AUTH_STORAGE_KEY);
+        }
+      } catch (err) {
+        // Clear invalid or expired session tokens (e.g. legacy mock tokens)
+        if (err?.status === 401) {
+          localStorage.removeItem(AUTH_STORAGE_KEY);
+          sessionStorage.removeItem(AUTH_STORAGE_KEY);
+        } else {
+          console.warn('Failed to verify authentication session:', err);
+        }
+      } finally {
+        setIsLoading(false);
       }
-    } catch (err) {
-      console.warn('Failed to parse stored authentication session:', err);
-      localStorage.removeItem(AUTH_STORAGE_KEY);
-      sessionStorage.removeItem(AUTH_STORAGE_KEY);
-    } finally {
-      setIsLoading(false);
-    }
+    };
+
+    initSession();
   }, []);
 
   const login = async (email, password, rememberMe = false) => {
-    // Simulate slight authentication latency for realistic UX feel
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    try {
+      const res = await apiClient.post('/auth/login', { email, password });
 
-    const result = authenticateUser(email, password);
+      if (res?.success && res.user && res.token) {
+        const authenticatedUser = { ...res.user, token: res.token };
+        const authData = {
+          user: authenticatedUser,
+          token: res.token,
+          loginAt: new Date().toISOString(),
+        };
 
-    if (result.success && result.user) {
-      const authData = {
-        user: result.user,
-        token: result.user.token,
-        loginAt: new Date().toISOString(),
+        const storage = rememberMe ? localStorage : sessionStorage;
+        localStorage.removeItem(AUTH_STORAGE_KEY);
+        sessionStorage.removeItem(AUTH_STORAGE_KEY);
+        storage.setItem(AUTH_STORAGE_KEY, JSON.stringify(authData));
+
+        setUser(authenticatedUser);
+        setRole(authenticatedUser.role);
+        setIsAuthenticated(true);
+
+        return { success: true, user: authenticatedUser };
+      }
+
+      return {
+        success: false,
+        error: res?.error || 'Unable to sign in. Please check your credentials.',
       };
-
-      setUser(result.user);
-      setRole(result.user.role);
-      setIsAuthenticated(true);
-
-      const storage = rememberMe ? localStorage : sessionStorage;
-      // Clear previous sessions in alternate storage
-      localStorage.removeItem(AUTH_STORAGE_KEY);
-      sessionStorage.removeItem(AUTH_STORAGE_KEY);
-
-      storage.setItem(AUTH_STORAGE_KEY, JSON.stringify(authData));
-
-      return { success: true, user: result.user };
+    } catch (err) {
+      return {
+        success: false,
+        error: err?.message || 'Unable to reach authentication server.',
+      };
     }
-
-    return { success: false, error: result.error || 'Unable to sign in. Please check your credentials.' };
   };
 
   const logout = () => {
@@ -89,7 +115,7 @@ export const AuthProvider = ({ children }) => {
         isLoading,
         login,
         logout,
-        setRole, // Support role override for testing if needed
+        setRole,
       }}
     >
       {children}

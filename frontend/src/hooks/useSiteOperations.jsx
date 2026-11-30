@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import {
   INITIAL_DAILY_REPORTS,
   INITIAL_WORK_PROGRESS,
@@ -9,11 +9,9 @@ import {
   INITIAL_TOMORROW_PLANS,
   INITIAL_SITE_ALERTS,
 } from '../mock/siteOperationsData';
-import { useProjects } from './useProjects';
-import { useMaterials } from './useMaterials';
-import { useLabour } from './useLabour';
-import { useProcurement } from './useProcurement';
 import { useToast } from './useToast';
+import { useAuth } from './useAuth';
+import { apiClient, createSyncQueue } from '../services/api';
 
 const SiteOperationsContext = createContext({
   dailyReports: [],
@@ -43,6 +41,7 @@ const SiteOperationsContext = createContext({
 });
 
 export const SiteOperationsProvider = ({ children }) => {
+  const { isAuthenticated } = useAuth();
   const [dailyReports, setDailyReports] = useState(INITIAL_DAILY_REPORTS);
   const [workProgress, setWorkProgress] = useState(INITIAL_WORK_PROGRESS);
   const [siteIssues, setSiteIssues] = useState(INITIAL_SITE_ISSUES);
@@ -51,14 +50,37 @@ export const SiteOperationsProvider = ({ children }) => {
   const [siteEvidence, setSiteEvidence] = useState(INITIAL_SITE_EVIDENCE);
   const [tomorrowPlans, setTomorrowPlans] = useState(INITIAL_TOMORROW_PLANS);
   const [siteAlerts, setSiteAlerts] = useState(INITIAL_SITE_ALERTS);
+  const enqueueSyncRef = useRef(createSyncQueue());
 
-  const { projects, tasks } = useProjects();
-  const { consumption, inventory } = useMaterials();
-  const { workers, attendance } = useLabour();
-  const { deliveries, purchaseRequests } = useProcurement();
   const { addToast } = useToast();
 
-  // Helper getters
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let cancelled = false;
+
+    apiClient
+      .get('/site-operations/bootstrap')
+      .then((res) => {
+        if (cancelled || !res?.success || !res.data) return;
+        const d = res.data;
+        if (Array.isArray(d.dailyReports)) setDailyReports(d.dailyReports);
+        if (Array.isArray(d.workProgress)) setWorkProgress(d.workProgress);
+        if (Array.isArray(d.siteIssues)) setSiteIssues(d.siteIssues);
+        if (Array.isArray(d.safetyIncidents)) setSafetyIncidents(d.safetyIncidents);
+        if (Array.isArray(d.siteActivities)) setSiteActivities(d.siteActivities);
+        if (Array.isArray(d.siteEvidence)) setSiteEvidence(d.siteEvidence);
+        if (Array.isArray(d.tomorrowPlans)) setTomorrowPlans(d.tomorrowPlans);
+        if (Array.isArray(d.siteAlerts)) setSiteAlerts(d.siteAlerts);
+      })
+      .catch((err) => {
+        console.warn('Unable to load site operations from API, using local state:', err.message);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated]);
+
   const getDailyReportById = (id) => {
     return dailyReports.find((r) => r.id === id || r.reportNumber === id) || null;
   };
@@ -71,11 +93,27 @@ export const SiteOperationsProvider = ({ children }) => {
     return safetyIncidents.find((s) => s.id === id || s.incidentCode === id) || null;
   };
 
-  // Actions
+  const createSiteActivity = (activityData, options = {}) => {
+    const newActivity = {
+      id: `ACT-${Date.now()}`,
+      projectId: activityData.projectId || 'PRJ-001',
+      timestamp: activityData.timestamp || new Date().toISOString().replace('T', ' ').slice(0, 16),
+      type: activityData.type || 'Other',
+      title: activityData.title || 'Site Event',
+      description: activityData.description || '',
+      actor: activityData.actor || 'Site Supervisor',
+      relatedEntityType: activityData.relatedEntityType || '',
+      relatedEntityId: activityData.relatedEntityId || '',
+    };
+
+    setSiteActivities((prev) => [newActivity, ...prev]);
+    if (!options.skipApiSync) {
+      enqueueSyncRef.current(() => apiClient.post('/site-operations/activities', newActivity));
+    }
+  };
 
   // 1. Daily Reports
   const createDailyReport = (reportData) => {
-    const nextNum = dailyReports.length + 1;
     const dateStr = reportData.date || new Date().toISOString().split('T')[0];
     const reportNum = `DSR-${dateStr.replace(/-/g, '')}`;
 
@@ -89,15 +127,15 @@ export const SiteOperationsProvider = ({ children }) => {
       supervisorName: reportData.supervisorName || 'David Miller',
       weather: reportData.weather || 'Partly Cloudy',
       siteStatus: reportData.siteStatus || 'Operational',
-      workforcePresent: parseInt(reportData.workforcePresent) || 103,
-      workforceRequired: parseInt(reportData.workforceRequired) || 118,
+      workforcePresent: parseInt(reportData.workforcePresent, 10) || 103,
+      workforceRequired: parseInt(reportData.workforceRequired, 10) || 118,
       majorActivities: reportData.majorActivities || 'Daily construction activities execution.',
       completedWork: reportData.completedWork || '',
       materialConsumption: reportData.materialConsumption || [],
       equipmentUsed: reportData.equipmentUsed || '',
       openIssues: siteIssues.filter((i) => i.status !== 'Closed' && i.status !== 'Resolved').length,
       safetySummary: reportData.safetySummary || 'Daily TBT conducted; zero major accidents.',
-      overallProgress: parseInt(reportData.overallProgress) || 68,
+      overallProgress: parseInt(reportData.overallProgress, 10) || 68,
       remarks: reportData.remarks || '',
       tomorrowPlan: reportData.tomorrowPlan || '',
       status: 'Submitted',
@@ -105,14 +143,18 @@ export const SiteOperationsProvider = ({ children }) => {
 
     setDailyReports((prev) => [newReport, ...prev]);
 
-    // Create activity log
-    createSiteActivity({
-      projectId: newReport.projectId,
-      type: 'Task Completed',
-      title: `Daily Site Report ${reportNum} Submitted`,
-      description: `Report filed by ${newReport.supervisorName} for ${dateStr}.`,
-      actor: newReport.supervisorName,
-    });
+    createSiteActivity(
+      {
+        projectId: newReport.projectId,
+        type: 'Task Completed',
+        title: `Daily Site Report ${reportNum} Submitted`,
+        description: `Report filed by ${newReport.supervisorName} for ${dateStr}.`,
+        actor: newReport.supervisorName,
+      },
+      { skipApiSync: true }
+    );
+
+    enqueueSyncRef.current(() => apiClient.post('/site-operations/daily-reports', newReport));
 
     if (addToast) addToast({ type: 'success', title: 'Daily Report Submitted', message: `${reportNum} filed successfully.` });
     return { success: true, report: newReport };
@@ -122,16 +164,19 @@ export const SiteOperationsProvider = ({ children }) => {
     setDailyReports((prev) =>
       prev.map((r) => (r.id === reportId || r.reportNumber === reportId ? { ...r, ...data } : r))
     );
+    enqueueSyncRef.current(() =>
+      apiClient.put(`/site-operations/daily-reports/${encodeURIComponent(reportId)}`, data)
+    );
   };
 
   const submitDailyReport = (reportId) => {
     updateDailyReport(reportId, { status: 'Submitted' });
-    if (addToast) addToast({ type: 'info', title: 'Report Submitted', message: `Report submitted for PM review.` });
+    if (addToast) addToast({ type: 'info', title: 'Report Submitted', message: 'Report submitted for PM review.' });
   };
 
   const approveDailyReport = (reportId) => {
     updateDailyReport(reportId, { status: 'Approved' });
-    if (addToast) addToast({ type: 'success', title: 'Report Approved', message: `Daily report approved by PM.` });
+    if (addToast) addToast({ type: 'success', title: 'Report Approved', message: 'Daily report approved by PM.' });
   };
 
   // 2. Work Progress
@@ -144,6 +189,8 @@ export const SiteOperationsProvider = ({ children }) => {
 
     let status = progressData.status || 'In Progress';
     if (pct === 100) status = 'Completed';
+
+    const progressId = existingIdx >= 0 ? workProgress[existingIdx].id : `WPR-${Date.now()}`;
 
     if (existingIdx >= 0) {
       setWorkProgress((prev) =>
@@ -161,7 +208,7 @@ export const SiteOperationsProvider = ({ children }) => {
       );
     } else {
       const newProgress = {
-        id: `WPR-${Date.now()}`,
+        id: progressId,
         projectId: progressData.projectId || 'PRJ-001',
         projectName: progressData.projectName || 'Sunrise Heights',
         blockId: progressData.blockId || '',
@@ -181,6 +228,10 @@ export const SiteOperationsProvider = ({ children }) => {
       };
       setWorkProgress((prev) => [newProgress, ...prev]);
     }
+
+    enqueueSyncRef.current(() =>
+      apiClient.post('/site-operations/work-progress', { ...progressData, id: progressId })
+    );
 
     if (addToast) addToast({ type: 'success', title: 'Progress Logged', message: `Task progress updated to ${pct}%.` });
     return { success: true };
@@ -221,14 +272,18 @@ export const SiteOperationsProvider = ({ children }) => {
 
     setSiteIssues((prev) => [newIssue, ...prev]);
 
-    // Log Activity
-    createSiteActivity({
-      projectId: newIssue.projectId,
-      type: 'Issue Reported',
-      title: `New Site Issue Logged: ${newIssue.title}`,
-      description: `[${newIssue.type}] Priority: ${newIssue.priority}. ${newIssue.description}`,
-      actor: newIssue.reportedBy,
-    });
+    createSiteActivity(
+      {
+        projectId: newIssue.projectId,
+        type: 'Issue Reported',
+        title: `New Site Issue Logged: ${newIssue.title}`,
+        description: `[${newIssue.type}] Priority: ${newIssue.priority}. ${newIssue.description}`,
+        actor: newIssue.reportedBy,
+      },
+      { skipApiSync: true }
+    );
+
+    enqueueSyncRef.current(() => apiClient.post('/site-operations/issues', newIssue));
 
     if (addToast) addToast({ type: 'warning', title: 'Issue Reported', message: `${newIssue.issueCode} created.` });
     return { success: true, issue: newIssue };
@@ -238,10 +293,15 @@ export const SiteOperationsProvider = ({ children }) => {
     setSiteIssues((prev) =>
       prev.map((i) => (i.id === issueId || i.issueCode === issueId ? { ...i, ...data } : i))
     );
+    enqueueSyncRef.current(() =>
+      apiClient.put(`/site-operations/issues/${encodeURIComponent(issueId)}`, data)
+    );
   };
 
   const resolveSiteIssue = (issueId, resolutionData) => {
     const resText = typeof resolutionData === 'string' ? resolutionData : resolutionData.resolution;
+    const resolvedDate = new Date().toISOString().split('T')[0];
+
     setSiteIssues((prev) =>
       prev.map((i) =>
         i.id === issueId || i.issueCode === issueId
@@ -249,13 +309,21 @@ export const SiteOperationsProvider = ({ children }) => {
               ...i,
               status: 'Resolved',
               resolution: resText,
-              resolvedDate: new Date().toISOString().split('T')[0],
+              resolvedDate,
             }
           : i
       )
     );
 
-    if (addToast) addToast({ type: 'success', title: 'Issue Resolved', message: `Site issue marked as resolved.` });
+    enqueueSyncRef.current(() =>
+      apiClient.put(`/site-operations/issues/${encodeURIComponent(issueId)}`, {
+        status: 'Resolved',
+        resolution: resText,
+        resolvedDate,
+      })
+    );
+
+    if (addToast) addToast({ type: 'success', title: 'Issue Resolved', message: 'Site issue marked as resolved.' });
   };
 
   // 4. Safety Incidents
@@ -289,14 +357,18 @@ export const SiteOperationsProvider = ({ children }) => {
 
     setSafetyIncidents((prev) => [newIncident, ...prev]);
 
-    // Log Activity
-    createSiteActivity({
-      projectId: newIncident.projectId,
-      type: 'Inspection',
-      title: `Safety Incident Logged: ${newIncident.type}`,
-      description: `Severity: ${newIncident.severity}. ${newIncident.description}`,
-      actor: newIncident.reportedBy,
-    });
+    createSiteActivity(
+      {
+        projectId: newIncident.projectId,
+        type: 'Inspection',
+        title: `Safety Incident Logged: ${newIncident.type}`,
+        description: `Severity: ${newIncident.severity}. ${newIncident.description}`,
+        actor: newIncident.reportedBy,
+      },
+      { skipApiSync: true }
+    );
+
+    enqueueSyncRef.current(() => apiClient.post('/site-operations/safety', newIncident));
 
     if (addToast) addToast({ type: 'warning', title: 'Safety Incident Logged', message: `${newIncident.incidentCode} filed.` });
     return { success: true, incident: newIncident };
@@ -306,23 +378,9 @@ export const SiteOperationsProvider = ({ children }) => {
     setSafetyIncidents((prev) =>
       prev.map((s) => (s.id === incidentId || s.incidentCode === incidentId ? { ...s, ...data } : s))
     );
-  };
-
-  // 5. Site Activities
-  const createSiteActivity = (activityData) => {
-    const newActivity = {
-      id: `ACT-${Date.now()}`,
-      projectId: activityData.projectId || 'PRJ-001',
-      timestamp: activityData.timestamp || new Date().toISOString().replace('T', ' ').slice(0, 16),
-      type: activityData.type || 'Other',
-      title: activityData.title || 'Site Event',
-      description: activityData.description || '',
-      actor: activityData.actor || 'Site Supervisor',
-      relatedEntityType: activityData.relatedEntityType || '',
-      relatedEntityId: activityData.relatedEntityId || '',
-    };
-
-    setSiteActivities((prev) => [newActivity, ...prev]);
+    enqueueSyncRef.current(() =>
+      apiClient.put(`/site-operations/safety/${encodeURIComponent(incidentId)}`, data)
+    );
   };
 
   // 6. Site Evidence Gallery
@@ -347,7 +405,9 @@ export const SiteOperationsProvider = ({ children }) => {
     };
 
     setSiteEvidence((prev) => [newEvidence, ...prev]);
-    if (addToast) addToast({ type: 'success', title: 'Evidence Added', message: `Site photo saved to gallery.` });
+    enqueueSyncRef.current(() => apiClient.post('/site-operations/evidence', newEvidence));
+
+    if (addToast) addToast({ type: 'success', title: 'Evidence Added', message: 'Site photo saved to gallery.' });
     return { success: true, evidence: newEvidence };
   };
 
@@ -364,8 +424,8 @@ export const SiteOperationsProvider = ({ children }) => {
       taskId: planData.taskId || '',
       taskName: planData.taskName || 'Planned Task',
       date: planData.date || new Date(Date.now() + 86400000).toISOString().split('T')[0],
-      requiredWorkforce: parseInt(planData.requiredWorkforce) || 25,
-      availableWorkforce: parseInt(planData.availableWorkforce) || 25,
+      requiredWorkforce: parseInt(planData.requiredWorkforce, 10) || 25,
+      availableWorkforce: parseInt(planData.availableWorkforce, 10) || 25,
       labourReadiness: planData.labourReadiness || '100%',
       requiredMaterial: planData.requiredMaterial || 'Cement 200 bags',
       expectedMaterial: planData.expectedMaterial || 'In Stock',
@@ -376,7 +436,9 @@ export const SiteOperationsProvider = ({ children }) => {
     };
 
     setTomorrowPlans((prev) => [newPlan, ...prev]);
-    if (addToast) addToast({ type: 'success', title: 'Tomorrow Plan Saved', message: `Work plan for tomorrow created.` });
+    enqueueSyncRef.current(() => apiClient.post('/site-operations/tomorrow-plans', newPlan));
+
+    if (addToast) addToast({ type: 'success', title: 'Tomorrow Plan Saved', message: 'Work plan for tomorrow created.' });
     return { success: true, plan: newPlan };
   };
 

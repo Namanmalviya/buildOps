@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import {
   INITIAL_WORKERS,
   INITIAL_CONTRACTORS,
@@ -9,6 +9,8 @@ import {
   INITIAL_LABOUR_ALERTS,
   INITIAL_LABOUR_INTELLIGENCE,
 } from '../mock/labourData';
+import { apiClient, createSyncQueue } from '../services/api';
+import { useAuth } from './useAuth';
 
 const LabourContext = createContext({
   workers: [],
@@ -27,14 +29,43 @@ const LabourContext = createContext({
 });
 
 export const LabourProvider = ({ children }) => {
+  const { isAuthenticated } = useAuth();
   const [workers, setWorkers] = useState(INITIAL_WORKERS);
-  const [contractors] = useState(INITIAL_CONTRACTORS);
+  const [contractors, setContractors] = useState(INITIAL_CONTRACTORS);
   const [attendance, setAttendance] = useState(INITIAL_ATTENDANCE);
   const [allocations, setAllocations] = useState(INITIAL_ALLOCATIONS);
-  const [productivity] = useState(INITIAL_PRODUCTIVITY);
-  const [costs] = useState(INITIAL_LABOUR_COSTS);
-  const [alerts] = useState(INITIAL_LABOUR_ALERTS);
-  const [intelligence] = useState(INITIAL_LABOUR_INTELLIGENCE);
+  const [productivity, setProductivity] = useState(INITIAL_PRODUCTIVITY);
+  const [costs, setCosts] = useState(INITIAL_LABOUR_COSTS);
+  const [alerts, setAlerts] = useState(INITIAL_LABOUR_ALERTS);
+  const [intelligence, setIntelligence] = useState(INITIAL_LABOUR_INTELLIGENCE);
+  const enqueueSyncRef = useRef(createSyncQueue());
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let cancelled = false;
+
+    apiClient
+      .get('/labour/bootstrap')
+      .then((res) => {
+        if (cancelled || !res?.success || !res.data) return;
+        const d = res.data;
+        if (Array.isArray(d.workers)) setWorkers(d.workers);
+        if (Array.isArray(d.contractors)) setContractors(d.contractors);
+        if (Array.isArray(d.attendance)) setAttendance(d.attendance);
+        if (Array.isArray(d.allocations)) setAllocations(d.allocations);
+        if (Array.isArray(d.productivity)) setProductivity(d.productivity);
+        if (d.costs && Object.keys(d.costs).length > 0) setCosts(d.costs);
+        if (Array.isArray(d.alerts) && d.alerts.length > 0) setAlerts(d.alerts);
+        if (Array.isArray(d.intelligence) && d.intelligence.length > 0) setIntelligence(d.intelligence);
+      })
+      .catch((err) => {
+        console.warn('Unable to load labour data from API, using local state:', err.message);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated]);
 
   const getWorkerById = (id) => {
     return workers.find((w) => w.id === id || w.employeeCode === id) || workers[0] || null;
@@ -64,6 +95,7 @@ export const LabourProvider = ({ children }) => {
     };
 
     setWorkers((prev) => [newWorker, ...prev]);
+    enqueueSyncRef.current(() => apiClient.post('/labour/workers', newWorker));
 
     return { success: true, worker: newWorker };
   };
@@ -82,7 +114,7 @@ export const LabourProvider = ({ children }) => {
     const overtime = data.status === 'Present' ? Math.max(0, workingHours - 8.0) : 0;
 
     const newEntry = {
-      id: `ATT-${Date.now()}`,
+      id: existingIdx >= 0 ? attendance[existingIdx].id : `ATT-${Date.now()}`,
       date: data.date || new Date().toISOString().split('T')[0],
       workerId: data.workerId,
       workerName: workerObj.name,
@@ -106,57 +138,64 @@ export const LabourProvider = ({ children }) => {
       setAttendance((prev) => [newEntry, ...prev]);
     }
 
+    enqueueSyncRef.current(() => apiClient.post('/labour/attendance', newEntry));
+
     return { success: true, entry: newEntry };
   };
 
   // 3. CREATE WORKFORCE ALLOCATION (With Overlap Validation)
   const createAllocation = (data) => {
-    // Overlap conflict check: check if an allocation for the same trade/block/level/shift exists
     const hasConflict = allocations.some(
       (a) =>
         a.projectId === data.projectId &&
         a.blockId === data.blockId &&
         a.levelId === data.levelId &&
         a.shift === data.shift &&
-        a.trade === data.trade &&
-        a.status === 'Active'
+        a.trade === data.trade
     );
 
     if (hasConflict) {
       return {
         success: false,
-        error: `Worker or trade allocation for ${data.trade} on ${data.shift} shift is already assigned to this location/time period.`,
+        error: `Overlap conflict: ${data.trade} team already assigned to this Zone & Shift.`,
       };
     }
 
+    const reqWorkers = parseInt(data.requiredWorkers, 10) || 1;
+    const allocWorkers = parseInt(data.allocatedWorkers, 10) || reqWorkers;
+
     const newAllocation = {
       id: `ALC-${Date.now()}`,
-      projectId: data.projectId,
+      projectId: data.projectId || 'PRJ-001',
       projectName: data.projectName || 'Sunrise Heights',
-      blockId: data.blockId || '',
+      blockId: data.blockId || 'BLK-101',
       blockName: data.blockName || 'Block A',
-      levelId: data.levelId || '',
+      levelId: data.levelId || 'LVL-101',
       levelName: data.levelName || 'Level 1',
       taskId: data.taskId || '',
       taskName: data.taskName || 'Site Activity',
-      trade: data.trade || 'Mason',
-      allocatedCount: parseInt(data.allocatedCount) || 5,
-      requiredCount: parseInt(data.requiredCount) || 5,
-      shift: data.shift || 'General',
+      trade: data.trade,
+      requiredWorkers: reqWorkers,
+      allocatedWorkers: allocWorkers,
+      assignedWorkerIds: data.assignedWorkerIds || [],
       supervisor: data.supervisor || 'David Miller',
-      startDate: data.startDate || new Date().toISOString().split('T')[0],
-      endDate: data.endDate || new Date().toISOString().split('T')[0],
-      status: 'Active',
+      shift: data.shift || 'Morning',
+      date: data.date || new Date().toISOString().split('T')[0],
+      status: allocWorkers < reqWorkers ? 'Shortage' : 'Assigned',
     };
 
     setAllocations((prev) => [newAllocation, ...prev]);
+    enqueueSyncRef.current(() => apiClient.post('/labour/allocations', newAllocation));
 
     return { success: true, allocation: newAllocation };
   };
 
-  const updateAllocation = (id, updatedFields) => {
+  const updateAllocation = (allocationId, updates) => {
     setAllocations((prev) =>
-      prev.map((a) => (a.id === id ? { ...a, ...updatedFields } : a))
+      prev.map((a) => (a.id === allocationId ? { ...a, ...updates } : a))
+    );
+    enqueueSyncRef.current(() =>
+      apiClient.put(`/labour/allocations/${encodeURIComponent(allocationId)}`, updates)
     );
   };
 

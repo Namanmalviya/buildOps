@@ -7,7 +7,8 @@ import { AuthLayout } from '../layouts/AuthLayout';
 import { ProtectedRoute } from './ProtectedRoute';
 import { PublicOnlyRoute } from './PublicOnlyRoute';
 
-// Auth
+// Auth & Landing
+import { LandingPage } from '../pages/auth/landing';
 import { LoginPage } from '../pages/auth/LoginPage';
 import { ForgotPasswordPage } from '../pages/auth/ForgotPasswordPage';
 
@@ -97,6 +98,10 @@ import { SettingsPage } from '../pages/settings/SettingsPage';
 export const AppRoutes = () => {
   return (
     <Routes>
+      {/* Public Landing Page */}
+      <Route path="/" element={<LandingPage />} />
+      <Route path="/landing" element={<Navigate to="/" replace />} />
+
       {/* Public / Auth Routes */}
       <Route element={<AuthLayout />}>
         <Route
@@ -125,7 +130,6 @@ export const AppRoutes = () => {
           </ProtectedRoute>
         }
       >
-        <Route path="/" element={<Navigate to="/dashboard" replace />} />
         <Route path="/dashboard" element={<DashboardPage />} />
 
         {/* Projects */}

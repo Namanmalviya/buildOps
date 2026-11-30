@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import {
   INITIAL_PROJECTS,
   INITIAL_BLOCKS,
@@ -8,6 +8,8 @@ import {
   INITIAL_TASKS,
   INITIAL_ACTIVITIES,
 } from '../mock/projectData';
+import { apiClient, createSyncQueue } from '../services/api';
+import { useAuth } from './useAuth';
 
 const ProjectContext = createContext({
   projects: [],
@@ -33,6 +35,7 @@ const ProjectContext = createContext({
 });
 
 export const ProjectProvider = ({ children }) => {
+  const { isAuthenticated } = useAuth();
   const [projects, setProjects] = useState(INITIAL_PROJECTS);
   const [blocks, setBlocks] = useState(INITIAL_BLOCKS);
   const [levels, setLevels] = useState(INITIAL_LEVELS);
@@ -41,6 +44,34 @@ export const ProjectProvider = ({ children }) => {
   const [tasks, setTasks] = useState(INITIAL_TASKS);
   const [activities, setActivities] = useState(INITIAL_ACTIVITIES);
   const [selectedProjectId, setSelectedProjectId] = useState('PRJ-001');
+  const enqueueSyncRef = useRef(createSyncQueue());
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let cancelled = false;
+
+    apiClient
+      .get('/projects/bootstrap')
+      .then((res) => {
+        if (cancelled || !res?.success || !res.data) return;
+        const { projects: p, blocks: b, levels: l, phases: ph, milestones: m, tasks: t, activities: a } =
+          res.data;
+        if (Array.isArray(p)) setProjects(p);
+        if (Array.isArray(b)) setBlocks(b);
+        if (Array.isArray(l)) setLevels(l);
+        if (Array.isArray(ph)) setPhases(ph);
+        if (Array.isArray(m)) setMilestones(m);
+        if (Array.isArray(t)) setTasks(t);
+        if (Array.isArray(a)) setActivities(a);
+      })
+      .catch((err) => {
+        console.warn('Unable to load projects from API, using local state:', err.message);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated]);
 
   const getProjectById = (id) => {
     return projects.find((p) => p.id === id || p.code === id) || projects[0] || null;
@@ -57,7 +88,6 @@ export const ProjectProvider = ({ children }) => {
   const getPhasesByProjectId = (projectId) => {
     const prjPhases = phases.filter((p) => p.projectId === projectId);
     if (prjPhases.length > 0) return prjPhases;
-    // Fallback default phases if newly created project
     return [
       { id: `PHS-1-${projectId}`, projectId, name: 'Foundation & Substructure', plannedProgress: 80, actualProgress: 80, variance: 0, status: 'Completed' },
       { id: `PHS-2-${projectId}`, projectId, name: 'Superstructure Framing', plannedProgress: 50, actualProgress: 45, variance: -5, status: 'In Progress' },
@@ -84,15 +114,15 @@ export const ProjectProvider = ({ children }) => {
     const prjActivities = activities.filter((a) => a.projectId === projectId);
     if (prjActivities.length > 0) return prjActivities;
     return [
-      { id: `ACT-DEF-1`, projectId, timestamp: 'Today — 09:00 AM', actor: 'System', action: 'Project context initialized.', type: 'info' },
+      { id: 'ACT-DEF-1', projectId, timestamp: 'Today — 09:00 AM', actor: 'System', action: 'Project context initialized.', type: 'info' },
     ];
   };
 
   const addProject = (projectData) => {
     const nextNum = projects.length + 1;
-    const newId = `PRJ-00${nextNum}`;
+    const newId = `PRJ-${String(nextNum).padStart(3, '0')}`;
     const newCode = projectData.code || `PRJ-${String(nextNum).padStart(3, '0')}`;
-    
+
     const newProject = {
       id: newId,
       code: newCode,
@@ -117,7 +147,6 @@ export const ProjectProvider = ({ children }) => {
 
     setProjects((prev) => [newProject, ...prev]);
 
-    // Create default Site Structure (Block A & Block B)
     const newBlockA = { id: `BLK-${newId}-A`, projectId: newId, name: 'Block A', type: 'Main Structure' };
     const newBlockB = { id: `BLK-${newId}-B`, projectId: newId, name: 'Block B', type: 'Auxiliary Building' };
     setBlocks((prev) => [...prev, newBlockA, newBlockB]);
@@ -129,7 +158,6 @@ export const ProjectProvider = ({ children }) => {
       { id: `LVL-${newId}-B1`, blockId: newBlockB.id, name: 'Ground Floor', order: 1, usage: 'Storage & Utility' },
     ]);
 
-    // Add activity log entry
     setActivities((prev) => [
       {
         id: `ACT-${Date.now()}`,
@@ -141,6 +169,8 @@ export const ProjectProvider = ({ children }) => {
       },
       ...prev,
     ]);
+
+    enqueueSyncRef.current(() => apiClient.post('/projects', newProject));
 
     return newProject;
   };
@@ -158,14 +188,16 @@ export const ProjectProvider = ({ children }) => {
     setActivities((prev) => [
       {
         id: `ACT-${Date.now()}`,
-        projectId: projectId,
+        projectId,
         timestamp: 'Just now',
         actor: 'Project Manager',
-        action: `updated project metadata.`,
+        action: 'updated project metadata.',
         type: 'project_updated',
       },
       ...prev,
     ]);
+
+    enqueueSyncRef.current(() => apiClient.put(`/projects/${encodeURIComponent(projectId)}`, updatedFields));
   };
 
   const addTask = (taskData) => {
@@ -203,6 +235,8 @@ export const ProjectProvider = ({ children }) => {
       ...prev,
     ]);
 
+    enqueueSyncRef.current(() => apiClient.post('/projects/tasks', newTask));
+
     return newTask;
   };
 
@@ -215,6 +249,8 @@ export const ProjectProvider = ({ children }) => {
         return t;
       })
     );
+
+    enqueueSyncRef.current(() => apiClient.put(`/projects/tasks/${encodeURIComponent(taskId)}`, updatedFields));
   };
 
   return (

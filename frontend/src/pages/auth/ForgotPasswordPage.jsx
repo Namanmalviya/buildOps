@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { Input } from '../../components/forms/Input';
 import { Button } from '../../components/ui/Button';
 import { Mail, ArrowLeft, CheckCircle2, ShieldCheck } from 'lucide-react';
+import { apiClient } from '../../services/api';
 
 export const ForgotPasswordPage = () => {
   const [email, setEmail] = useState('');
@@ -32,11 +33,14 @@ export const ForgotPasswordPage = () => {
     setError('');
     setIsSubmitting(true);
 
-    // Simulate network request
-    await new Promise((resolve) => setTimeout(resolve, 800));
-
-    setIsSubmitting(false);
-    setIsSubmitted(true);
+    try {
+      await apiClient.post('/auth/forgot-password', { email });
+      setIsSubmitted(true);
+    } catch (err) {
+      setError(err?.message || 'Unable to process password reset request.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (

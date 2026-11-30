@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import {
   INITIAL_MATERIALS,
   INITIAL_INVENTORY,
@@ -10,6 +10,8 @@ import {
   INITIAL_INTELLIGENCE,
   INITIAL_COST_SNAPSHOT,
 } from '../mock/materialData';
+import { apiClient, createSyncQueue } from '../services/api';
+import { useAuth } from './useAuth';
 
 const MaterialContext = createContext({
   materials: [],
@@ -34,6 +36,7 @@ const MaterialContext = createContext({
 });
 
 export const MaterialProvider = ({ children }) => {
+  const { isAuthenticated } = useAuth();
   const [materials, setMaterials] = useState(INITIAL_MATERIALS);
   const [inventory, setInventory] = useState(INITIAL_INVENTORY);
   const [stockMovements, setStockMovements] = useState(INITIAL_STOCK_MOVEMENTS);
@@ -41,8 +44,37 @@ export const MaterialProvider = ({ children }) => {
   const [consumption, setConsumption] = useState(INITIAL_CONSUMPTION);
   const [wastage, setWastage] = useState(INITIAL_WASTAGE);
   const [alerts, setAlerts] = useState(INITIAL_ALERTS);
-  const [intelligence] = useState(INITIAL_INTELLIGENCE);
-  const [costSnapshot] = useState(INITIAL_COST_SNAPSHOT);
+  const [intelligence, setIntelligence] = useState(INITIAL_INTELLIGENCE);
+  const [costSnapshot, setCostSnapshot] = useState(INITIAL_COST_SNAPSHOT);
+  const enqueueSyncRef = useRef(createSyncQueue());
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let cancelled = false;
+
+    apiClient
+      .get('/materials/bootstrap')
+      .then((res) => {
+        if (cancelled || !res?.success || !res.data) return;
+        const d = res.data;
+        if (Array.isArray(d.materials)) setMaterials(d.materials);
+        if (Array.isArray(d.inventory)) setInventory(d.inventory);
+        if (Array.isArray(d.stockMovements)) setStockMovements(d.stockMovements);
+        if (Array.isArray(d.requests)) setRequests(d.requests);
+        if (Array.isArray(d.consumption)) setConsumption(d.consumption);
+        if (Array.isArray(d.wastage)) setWastage(d.wastage);
+        if (Array.isArray(d.alerts)) setAlerts(d.alerts);
+        if (Array.isArray(d.intelligence) && d.intelligence.length > 0) setIntelligence(d.intelligence);
+        if (d.costSnapshot && Object.keys(d.costSnapshot).length > 0) setCostSnapshot(d.costSnapshot);
+      })
+      .catch((err) => {
+        console.warn('Unable to load materials from API, using local state:', err.message);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated]);
 
   const getInventoryByProjectId = (projectId) => {
     if (!projectId || projectId === 'ALL') return inventory;
@@ -60,14 +92,15 @@ export const MaterialProvider = ({ children }) => {
   };
 
   // 1. STOCK IN / RECEIVE
-  const recordStockIn = (data) => {
+  const recordStockIn = (data, options = {}) => {
     const qty = parseFloat(data.quantity) || 0;
     if (qty <= 0) return { success: false, error: 'Quantity must be greater than 0.' };
 
     const materialObj = materials.find((m) => m.id === data.materialId) || materials[0];
+    const movementId = `MOV-${Date.now()}`;
 
     const newMovement = {
-      id: `MOV-${Date.now()}`,
+      id: movementId,
       materialId: data.materialId,
       materialName: materialObj.name,
       projectId: data.projectId || 'PRJ-001',
@@ -89,7 +122,6 @@ export const MaterialProvider = ({ children }) => {
 
     setStockMovements((prev) => [newMovement, ...prev]);
 
-    // Update inventory stock
     setInventory((prev) => {
       const existingIdx = prev.findIndex(
         (inv) => inv.materialId === data.materialId && inv.projectId === data.projectId
@@ -113,39 +145,48 @@ export const MaterialProvider = ({ children }) => {
           }
           return inv;
         });
-      } else {
-        // Add new inventory entry
-        const newInv = {
-          id: `INV-${Date.now()}`,
-          materialId: data.materialId,
-          materialCode: materialObj.code,
-          materialName: materialObj.name,
-          category: materialObj.category,
-          unit: materialObj.unit,
-          projectId: data.projectId || 'PRJ-001',
-          projectName: data.projectName || 'Sunrise Heights',
-          blockId: data.blockId || 'BLK-101',
-          blockName: data.blockName || 'Storage Yard',
-          locationName: data.locationName || `${data.blockName || 'Yard'} Store`,
-          quantityAvailable: qty,
-          quantityReserved: 0,
-          quantityInTransit: 0,
-          reorderLevel: materialObj.reorderLevel,
-          minimumStock: materialObj.minimumStock,
-          averageDailyConsumption: 10,
-          estimatedDaysRemaining: Math.round(qty / 10),
-          lastUpdated: new Date().toISOString().replace('T', ' ').slice(0, 16),
-          status: 'Healthy',
-          unitPrice: materialObj.unitPrice,
-        };
-        return [newInv, ...prev];
       }
+
+      const newInv = {
+        id: `INV-${Date.now()}`,
+        materialId: data.materialId,
+        materialCode: materialObj.code,
+        materialName: materialObj.name,
+        category: materialObj.category,
+        unit: materialObj.unit,
+        projectId: data.projectId || 'PRJ-001',
+        projectName: data.projectName || 'Sunrise Heights',
+        blockId: data.blockId || 'BLK-101',
+        blockName: data.blockName || 'Storage Yard',
+        locationName: data.locationName || `${data.blockName || 'Yard'} Store`,
+        quantityAvailable: qty,
+        quantityReserved: 0,
+        quantityInTransit: 0,
+        reorderLevel: materialObj.reorderLevel,
+        minimumStock: materialObj.minimumStock,
+        averageDailyConsumption: 10,
+        estimatedDaysRemaining: Math.round(qty / 10),
+        lastUpdated: new Date().toISOString().replace('T', ' ').slice(0, 16),
+        status: 'Healthy',
+        unitPrice: materialObj.unitPrice,
+      };
+      return [newInv, ...prev];
     });
+
+    if (!options.skipApiSync) {
+      enqueueSyncRef.current(() =>
+        apiClient.post('/materials/stock-in', {
+          ...data,
+          movementId,
+          reference: newMovement.reference,
+        })
+      );
+    }
 
     return { success: true, movement: newMovement };
   };
 
-  // 2. STOCK ISSUE / OUT (Validates stock & creates consumption record)
+  // 2. STOCK ISSUE / OUT
   const issueMaterial = (data) => {
     const qty = parseFloat(data.quantity) || 0;
     if (qty <= 0) return { success: false, error: 'Quantity must be greater than 0.' };
@@ -162,8 +203,10 @@ export const MaterialProvider = ({ children }) => {
     }
 
     const materialObj = materials.find((m) => m.id === data.materialId) || materials[0];
+    const movementId = `MOV-${Date.now()}`;
+    const consumptionId = `CNS-${Date.now()}`;
+    const reference = `REQ-2026-${Math.floor(100 + Math.random() * 900)}`;
 
-    // Decrease Inventory
     setInventory((prev) =>
       prev.map((inv) => {
         if (inv.materialId === data.materialId && inv.projectId === data.projectId) {
@@ -185,9 +228,8 @@ export const MaterialProvider = ({ children }) => {
       })
     );
 
-    // Create Stock Movement
     const newMovement = {
-      id: `MOV-${Date.now()}`,
+      id: movementId,
       materialId: data.materialId,
       materialName: materialObj.name,
       projectId: data.projectId,
@@ -201,7 +243,7 @@ export const MaterialProvider = ({ children }) => {
       type: 'ISSUED',
       quantity: qty,
       unit: materialObj.unit,
-      reference: `REQ-2026-${Math.floor(100 + Math.random() * 900)}`,
+      reference,
       actor: data.requestedBy || 'Site Supervisor',
       date: new Date().toISOString().replace('T', ' ').slice(0, 19),
       notes: data.notes || 'Issued for site execution.',
@@ -209,9 +251,8 @@ export const MaterialProvider = ({ children }) => {
 
     setStockMovements((prev) => [newMovement, ...prev]);
 
-    // Create Consumption Record automatically from issue
     const newConsumption = {
-      id: `CNS-${Date.now()}`,
+      id: consumptionId,
       date: new Date().toISOString().split('T')[0],
       materialId: data.materialId,
       materialName: materialObj.name,
@@ -223,7 +264,7 @@ export const MaterialProvider = ({ children }) => {
       levelName: data.levelName || 'Level 1',
       taskId: data.taskId || '',
       taskName: data.taskName || 'Site Execution',
-      plannedQuantity: Math.round(qty * 0.9), // Planned benchmark
+      plannedQuantity: Math.round(qty * 0.9),
       actualQuantity: qty,
       variance: Math.round(qty * 0.1 * 10) / 10,
       variancePercentage: 10.0,
@@ -232,6 +273,15 @@ export const MaterialProvider = ({ children }) => {
     };
 
     setConsumption((prev) => [newConsumption, ...prev]);
+
+    enqueueSyncRef.current(() =>
+      apiClient.post('/materials/issue', {
+        ...data,
+        movementId,
+        consumptionId,
+        reference,
+      })
+    );
 
     return { success: true };
   };
@@ -266,6 +316,7 @@ export const MaterialProvider = ({ children }) => {
     };
 
     setRequests((prev) => [newRequest, ...prev]);
+    enqueueSyncRef.current(() => apiClient.post('/materials/requests', newRequest));
 
     return { success: true, request: newRequest };
   };
@@ -275,11 +326,21 @@ export const MaterialProvider = ({ children }) => {
     setRequests((prev) =>
       prev.map((r) => (r.id === requestId ? { ...r, status: 'Approved' } : r))
     );
+    enqueueSyncRef.current(() =>
+      apiClient.patch(`/materials/requests/${encodeURIComponent(requestId)}/status`, {
+        status: 'Approved',
+      })
+    );
   };
 
   const rejectMaterialRequest = (requestId) => {
     setRequests((prev) =>
       prev.map((r) => (r.id === requestId ? { ...r, status: 'Rejected' } : r))
+    );
+    enqueueSyncRef.current(() =>
+      apiClient.patch(`/materials/requests/${encodeURIComponent(requestId)}/status`, {
+        status: 'Rejected',
+      })
     );
   };
 
@@ -314,6 +375,7 @@ export const MaterialProvider = ({ children }) => {
     };
 
     setConsumption((prev) => [newEntry, ...prev]);
+    enqueueSyncRef.current(() => apiClient.post('/materials/consumption', { ...data, id: newEntry.id }));
   };
 
   // 6. RECORD WASTAGE
@@ -322,9 +384,11 @@ export const MaterialProvider = ({ children }) => {
     if (qty <= 0) return { success: false, error: 'Quantity must be greater than 0.' };
 
     const materialObj = materials.find((m) => m.id === data.materialId) || materials[0];
+    const wastageId = `WST-${Date.now()}`;
+    const movementId = `MOV-${Date.now()}`;
 
     const newWastage = {
-      id: `WST-${Date.now()}`,
+      id: wastageId,
       materialId: data.materialId,
       materialName: materialObj.name,
       projectId: data.projectId,
@@ -341,7 +405,6 @@ export const MaterialProvider = ({ children }) => {
 
     setWastage((prev) => [newWastage, ...prev]);
 
-    // Decrease Inventory
     setInventory((prev) =>
       prev.map((inv) => {
         if (inv.materialId === data.materialId && inv.projectId === data.projectId) {
@@ -356,10 +419,9 @@ export const MaterialProvider = ({ children }) => {
       })
     );
 
-    // Record Wastage Movement
     setStockMovements((prev) => [
       {
-        id: `MOV-${Date.now()}`,
+        id: movementId,
         materialId: data.materialId,
         materialName: materialObj.name,
         projectId: data.projectId,
@@ -376,6 +438,10 @@ export const MaterialProvider = ({ children }) => {
       },
       ...prev,
     ]);
+
+    enqueueSyncRef.current(() =>
+      apiClient.post('/materials/wastage', { ...data, id: wastageId, movementId })
+    );
 
     return { success: true };
   };
